@@ -1,0 +1,226 @@
+/* Timberworks — workshop-warm UI: timber brown, steel blue, safety yellow.
+   System fonts only, offline. Layout is fixed to the 1280x720 stage so
+   screenshots always frame the same game. */
+
+:root {
+  --timber: #8a5a30;
+  --timber-dark: #5b3a17;
+  --timber-light: #c98f3d;
+  --steel: #3d5a73;
+  --yellow: #ffd23e;
+  --red: #e23b3b;
+  --green: #2e9e5b;
+  --ink: #241a10;
+  --paper: #fdf6e3;
+  --surface: #fffaf0;
+  --font-body: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-data: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  font-family: var(--font-body);
+  background: #2b2118;
+  color: var(--ink);
+  overflow-x: clip;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+#topbar {
+  width: 1280px;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 16px;
+  background: var(--timber-dark);
+  color: #fff;
+  flex-wrap: wrap;
+}
+.brand { display: flex; align-items: center; gap: 10px; }
+.brand-mark { font-size: 34px; line-height: 1; }
+.brand h1 {
+  margin: 0;
+  font-size: 26px;
+  letter-spacing: 0.5px;
+  color: var(--yellow);
+}
+.tagline { margin: 0; font-size: 13px; color: #f3e2c2; }
+.hud { display: flex; gap: 8px; margin-left: auto; flex-wrap: wrap; }
+.chip {
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-family: var(--font-data);
+  font-size: 14px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.chip.dim { opacity: 0.75; font-weight: 400; }
+.chip.over { background: var(--red); border-color: #fff; }
+.controls { display: flex; gap: 8px; flex-wrap: wrap; }
+
+.btn {
+  font-family: var(--font-body);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+  background: var(--paper);
+  border: 2px solid var(--timber);
+  border-radius: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  min-height: 36px;
+}
+.btn:hover { background: #fff; border-color: var(--timber-dark); }
+.btn:active { transform: scale(0.97); }
+.btn:focus-visible { outline: 2px solid var(--yellow); outline-offset: 2px; }
+.btn.primary { background: var(--yellow); border-color: var(--timber-dark); }
+.btn.wide { width: 100%; margin-top: 8px; }
+
+#toolbar {
+  width: 1280px;
+  max-width: 100%;
+  display: flex;
+  gap: 8px;
+  padding: 10px 16px;
+  background: var(--timber);
+  flex-wrap: wrap;
+}
+.tool {
+  font-family: var(--font-body);
+  font-size: 15px;
+  font-weight: 700;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.25);
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-radius: 10px;
+  padding: 10px 14px;
+  cursor: pointer;
+  min-height: 44px;
+}
+.tool:hover { background: rgba(0, 0, 0, 0.4); }
+.tool:active { transform: scale(0.97); }
+.tool:focus-visible { outline: 2px solid var(--yellow); outline-offset: 2px; }
+.tool.active {
+  background: var(--yellow);
+  color: var(--ink);
+  border-color: #fff;
+}
+#tool-hint {
+  width: 1280px;
+  max-width: 100%;
+  margin: 0;
+  padding: 7px 16px;
+  background: var(--paper);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--steel);
+}
+
+#stage {
+  position: relative;
+  width: 1280px;
+  max-width: 100%;
+  background: #7ec8f2;
+}
+#game { display: block; width: 1280px; max-width: 100%; height: auto; touch-action: none; }
+
+.banner {
+  position: absolute;
+  left: 50%;
+  top: 14px;
+  transform: translateX(-50%);
+  max-width: 640px;
+  background: rgba(36, 26, 16, 0.88);
+  color: #fff;
+  border: 2px solid var(--yellow);
+  border-radius: 12px;
+  padding: 10px 18px;
+  text-align: center;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.25s ease-out;
+}
+.banner.show { opacity: 1; }
+.banner.bad { border-color: var(--red); }
+.banner-title { font-size: 19px; font-weight: 800; color: var(--yellow); }
+.banner-text { font-size: 14px; margin-top: 2px; }
+
+#level-panel {
+  position: absolute;
+  right: 12px;
+  top: 76px;
+  width: 238px;
+  background: rgba(255, 250, 240, 0.95);
+  border: 2px solid var(--timber);
+  border-radius: 12px;
+  padding: 12px;
+}
+#level-panel h2 { margin: 0 0 4px; font-size: 17px; color: var(--timber-dark); }
+#level-brief { margin: 0 0 10px; font-size: 13px; line-height: 1.45; }
+#level-list { display: flex; flex-direction: column; gap: 6px; }
+.level-btn {
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 700;
+  text-align: left;
+  background: #fff;
+  border: 2px solid var(--timber-light);
+  border-radius: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  min-height: 36px;
+}
+.level-btn:hover { background: var(--yellow); }
+.level-btn:focus-visible { outline: 2px solid var(--steel); outline-offset: 2px; }
+.zone-label { display: block; margin-top: 10px; font-size: 12px; font-weight: 700; color: var(--steel); }
+.zone-label select {
+  width: 100%;
+  margin-top: 4px;
+  font-size: 13px;
+  padding: 6px;
+  border-radius: 6px;
+  border: 1px solid var(--timber-light);
+}
+.keys { font-size: 11px; color: #6b5a44; line-height: 1.5; margin: 10px 0 0; }
+
+.result {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 460px;
+  max-width: 90%;
+  background: var(--surface);
+  border: 3px solid var(--timber-dark);
+  border-radius: 16px;
+  padding: 24px;
+  text-align: center;
+  display: none;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.4);
+}
+.result.show { display: block; }
+.result .stars { font-size: 34px; color: #e8a800; letter-spacing: 4px; }
+.result h2 { margin: 6px 0; font-size: 26px; color: var(--timber-dark); }
+.result p { font-size: 15px; line-height: 1.5; }
+.result-btns { display: flex; gap: 10px; justify-content: center; margin-top: 14px; }
+
+#statusbar {
+  width: 1280px;
+  max-width: 100%;
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 8px 16px;
+  background: var(--timber-dark);
+  color: #f3e2c2;
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+#status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
