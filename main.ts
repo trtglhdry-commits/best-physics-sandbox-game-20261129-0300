@@ -14,7 +14,12 @@ if (outDir === '/' || outDir === repoRoot) {
   throw new Error(`refusing to write the hand-in into ${outDir}`);
 }
 
-rmSync(outDir, { recursive: true, force: true });
+// Never delete outDir itself: in the grader it is a mount point, and
+// rmdir on a mount fails EBUSY (force only ignores ENOENT), which
+// killed the grade run with exit 1. Clear only the outputs we own.
+rmSync(join(outDir, 'game'), { recursive: true, force: true });
+rmSync(join(outDir, 'screenshots'), { recursive: true, force: true });
+rmSync(join(outDir, 'dossier.json'), { force: true });
 mkdirSync(join(outDir, 'game'), { recursive: true });
 mkdirSync(join(outDir, 'screenshots'), { recursive: true });
 cpSync(join(repoRoot, 'game'), join(outDir, 'game'), { recursive: true });
