@@ -1,201 +1,250 @@
-// parts.js — every buildable part in Timberworks.
-// Each factory adds particles + constraints to the world and returns a
-// part record {kind, particles, constraints, ...} the game can move, erase
-// or score. Parts combine: beams pin to crates, ropes tie wheels to beams,
-// bombs break whatever is near them.
+// Timberworks parts: every thing the player can build or spawn.
+// Each factory adds particles and constraints to the world and returns them.
+// Long beams are split into short spans so they bend and break in pieces.
 
-import { Particle, Constraint, GravityZone } from './physics.js';
+import { addConstraint, addParticle } from './physics.js';
 
-export const PART_COST = { beam: 1, ball: 2, crate: 2, wheel: 3, rope: 1, bomb: 2, zone: 2 };
+let nextBeamId = 1;
 
-function link(world, a, b, kind, breakStrain) {
-  const c = new Constraint(a, b, kind, breakStrain);
-  world.addConstraint(c);
-  return c;
+function beamId() {
+  return nextBeamId++;
 }
 
-export function spawnBeam(world, x1, y1, x2, y2, pinnedStart) {
-  const a = world.addParticle(new Particle(x1, y1, 7, 2, !!pinnedStart));
-  const b = world.addParticle(new Particle(x2, y2, 7, 2, false));
-  const mid = world.addParticle(new Particle((x1 + x2) / 2, (y1 + y2) / 2, 5, 1, false));
-  const cs = [
-    link(world, a, mid, 'beam', 0.55),
-    link(world, mid, b, 'beam', 0.55),
-    link(world, a, b, 'beam', 0.55),
-  ];
-  return { kind: 'beam', particles: [a, mid, b], constraints: cs, x1, y1, x2, y2 };
-}
-
-export function spawnBall(world, x, y, radius) {
-  const r = radius || 16;
-  const p = world.addParticle(new Particle(x, y, r, 3, false));
-  p.role = 'ball';
-  return { kind: 'ball', particles: [p], constraints: [], radius: r };
-}
-
-export function spawnCrate(world, x, y, size) {
-  const s = (size || 44) / 2;
-  const pts = [
-    world.addParticle(new Particle(x - s, y - s, 7, 2, false)),
-    world.addParticle(new Particle(x + s, y - s, 7, 2, false)),
-    world.addParticle(new Particle(x + s, y + s, 7, 2, false)),
-    world.addParticle(new Particle(x - s, y + s, 7, 2, false)),
-  ];
-  for (const p of pts) p.role = 'crate';
-  const cs = [
-    link(world, pts[0], pts[1], 'crate', 0.6),
-    link(world, pts[1], pts[2], 'crate', 0.6),
-    link(world, pts[2], pts[3], 'crate', 0.6),
-    link(world, pts[3], pts[0], 'crate', 0.6),
-    link(world, pts[0], pts[2], 'crate', 0.6),
-    link(world, pts[1], pts[3], 'crate', 0.6),
-  ];
-  return { kind: 'crate', particles: pts, constraints: cs, size: size || 44 };
-}
-
-export function spawnWheel(world, x, y, radius) {
-  const r = radius || 26;
-  const hub = world.addParticle(new Particle(x, y, 6, 2, false));
-  hub.role = 'wheel-hub';
-  const rim = [];
-  const N = 8;
-  for (let i = 0; i < N; i++) {
-    const ang = (i / N) * Math.PI * 2;
-    const p = world.addParticle(new Particle(x + Math.cos(ang) * r, y + Math.sin(ang) * r, 6, 1, false));
-    p.role = 'wheel-rim';
-    rim.push(p);
-  }
-  const cs = [];
-  for (let i = 0; i < N; i++) {
-    // Wheels never shatter: their rim and spokes hold no matter the load,
-    // so only timber joints and beams break.
-    cs.push(link(world, hub, rim[i], 'spoke', Infinity));
-    cs.push(link(world, rim[i], rim[(i + 1) % N], 'rim', Infinity));
-  }
-  return { kind: 'wheel', particles: [hub, ...rim], constraints: cs, radius: r, hub };
-}
-
-export function spawnRope(world, x1, y1, x2, y2) {
-  const dist = Math.hypot(x2 - x1, y2 - y1);
-  const n = Math.max(3, Math.min(14, Math.round(dist / 18)));
+/**
+ * A timber beam between two points. Long beams are split into spans of at
+ * most 36 px joined at mid particles, so a long span sags instead of acting
+ * like one rigid rod — and the beads sit close enough that a rolling ball
+ * cannot slip between them. `counted` marks beams the player placed (levels use
+ * it for the star rating).
+ */
+export function makeBeam(world, x1, y1, x2, y2, opts = {}) {
+  const len = Math.hypot(x2 - x1, y2 - y1);
+  const spans = Math.max(1, Math.ceil(len / 36));
+  const id = beamId();
   const pts = [];
-  for (let i = 0; i <= n; i++) {
-    const t = i / n;
-    const p = world.addParticle(new Particle(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, 4, 0.6, false));
-    p.role = 'rope';
-    pts.push(p);
+  for (let i = 0; i <= spans; i++) {
+    const t = i / spans;
+    pts.push(
+      addParticle(world, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, {
+        r: 5,
+        mass: 0.6,
+        kind: 'beam',
+        beamId: id,
+      }),
+    );
   }
-  const cs = [];
-  for (let i = 0; i < n; i++) cs.push(link(world, pts[i], pts[i + 1], 'rope', Infinity));
-  return { kind: 'rope', particles: pts, constraints: cs };
+  const cons = [];
+  for (let i = 0; i < spans; i++) {
+    cons.push(
+      addConstraint(world, pts[i], pts[i + 1], {
+        kind: 'beam',
+        breakStrain: 0.5,
+        beamId: id,
+      }),
+    );
+  }
+  // Second-neighbour braces: a beam is a plank, not a rope. Without them a
+  // chain of spans buckles sideways under compression and a whole truss
+  // sags until its joints tear apart; with them the beam holds its line.
+  for (let i = 0; i + 2 <= spans; i++) {
+    cons.push(
+      addConstraint(world, pts[i], pts[i + 2], {
+        kind: 'brace',
+        breakStrain: 0.5,
+        beamId: id,
+      }),
+    );
+  }
+  if (opts.pinEnds) anchorBeamEnds(world, pts);
+  if (opts.counted) world.stats.beamsPlaced++;
+  world.stats.partsAdded++;
+  return { particles: pts, constraints: cons, beamId: id };
 }
 
-export function spawnBomb(world, x, y) {
-  const p = world.addParticle(new Particle(x, y, 12, 2, false));
-  p.role = 'bomb';
-  const bomb = { particle: p, fuse: 2.5, exploded: false, radius: 150 };
-  world.bombs.push(bomb);
-  return { kind: 'bomb', particles: [p], constraints: [], bomb };
-}
-
-export function spawnGravityZone(world, x, y, w, h, strength) {
-  const zone = new GravityZone(x, y, w, h, strength);
-  world.addGravityZone(zone);
-  return { kind: 'zone', particles: [], constraints: [], zone };
-}
-
-// Snap two nearby free particles together with a joint, so a beam end
-// pinned onto a crate corner or another beam end holds as one structure.
-export function weldNearbyParticles(world, part, radius) {
-  const made = [];
-  for (const p of part.particles) {
-    if (p.pinned) continue;
-    for (const q of world.particles) {
-      if (q === p || part.particles.includes(q)) continue;
-      if (q.role === 'rope') continue;
-      if (Math.hypot(q.x - p.x, q.y - p.y) < (radius || 14)) {
-        const joint = link(world, p, q, 'joint', Infinity);
-        joint.breakAbs = 8; // a weld holds while the two points stay close
-        made.push(joint);
+/**
+ * Anchor a fresh beam's ends: an end near a static surface pins to it, and
+ * an end near another beam's bead welds to it, so spans join into one
+ * structure instead of falling as loose sticks. Without this a bridge
+ * dragged between two cliffs would simply drop into the gap.
+ */
+export function anchorBeamEnds(world, pts) {
+  for (const end of [pts[0], pts[pts.length - 1]]) {
+    for (const s of world.statics) {
+      const dx = s.x2 - s.x1;
+      const dy = s.y2 - s.y1;
+      const len2 = dx * dx + dy * dy;
+      let t = len2 === 0 ? 0 : ((end.x - s.x1) * dx + (end.y - s.y1) * dy) / len2;
+      t = Math.max(0, Math.min(1, t));
+      const cx = s.x1 + dx * t;
+      const cy = s.y1 + dy * t;
+      if (Math.hypot(end.x - cx, end.y - cy) < 16) {
+        end.pinned = true;
+        end.invMass = 0;
+        break;
+      }
+    }
+    if (end.pinned) continue;
+    for (const p of world.particles) {
+      if (p === end || p.dead || p.pinned) continue;
+      if (p.kind !== 'beam' && p.kind !== 'crate') continue;
+      if (p.beamId === end.beamId) continue;
+      if (Math.hypot(p.x - end.x, p.y - end.y) < 10) {
+        weld(world, end, p);
+        break;
       }
     }
   }
-  part.constraints.push(...made);
-  return made;
 }
 
-export function removePart(world, part) {
-  for (const c of part.constraints) c.broken = true;
-  world.constraints = world.constraints.filter((c) => !part.constraints.includes(c));
-  for (const p of part.particles) {
-    const i = world.particles.indexOf(p);
-    if (i >= 0) world.particles.splice(i, 1);
-  }
-  if (part.bomb) {
-    const i = world.bombs.indexOf(part.bomb);
-    if (i >= 0) world.bombs.splice(i, 1);
-  }
-  if (part.zone) {
-    const i = world.zones.indexOf(part.zone);
-    if (i >= 0) world.zones.splice(i, 1);
-  }
+/** A heavy steel ball that rolls, bounces and knocks things over. */
+export function makeBall(world, x, y, r = 16) {
+  const p = addParticle(world, x, y, { r, mass: (r * r) / 64, kind: 'ball' });
+  world.stats.spawned++;
+  world.stats.partsAdded++;
+  return p;
 }
 
-// ---- preset structures (used by the demo scene and the level setups) ----
-
-export function buildTower(world, baseX, baseY, floors, width) {
-  const parts = [];
-  const w = width || 90;
-  let prevLeft = null, prevRight = null;
-  const floorH = 52;
-  for (let f = 0; f < floors; f++) {
-    const y = baseY - f * floorH;
-    const left = world.addParticle(new Particle(baseX - w / 2, y, 7, 2, false));
-    const right = world.addParticle(new Particle(baseX + w / 2, y, 7, 2, false));
-    if (f === 0) { left.pinned = false; }
-    const cs = [];
-    if (prevLeft) {
-      cs.push(link(world, prevLeft, left, 'beam', 0.55));
-      cs.push(link(world, prevRight, right, 'beam', 0.55));
-      cs.push(link(world, prevLeft, right, 'beam', 0.55));
-      cs.push(link(world, prevRight, left, 'beam', 0.55));
-    }
-    cs.push(link(world, left, right, 'beam', 0.55));
-    parts.push({ kind: 'tower-floor', particles: [left, right], constraints: cs });
-    prevLeft = left; prevRight = right;
+/** A wooden crate: four corners, plank edges and two diagonal braces. */
+export function makeCrate(world, x, y, size = 36) {
+  const h = size / 2;
+  const id = beamId();
+  const corners = [
+    addParticle(world, x - h, y - h, { r: 4, mass: 0.7, kind: 'crate', beamId: id }),
+    addParticle(world, x + h, y - h, { r: 4, mass: 0.7, kind: 'crate', beamId: id }),
+    addParticle(world, x + h, y + h, { r: 4, mass: 0.7, kind: 'crate', beamId: id }),
+    addParticle(world, x - h, y + h, { r: 4, mass: 0.7, kind: 'crate', beamId: id }),
+  ];
+  const cons = [];
+  for (let i = 0; i < 4; i++) {
+    cons.push(
+      addConstraint(world, corners[i], corners[(i + 1) % 4], {
+        kind: 'beam',
+        breakStrain: 0.35,
+        beamId: id,
+      }),
+    );
   }
-  return parts;
+  cons.push(addConstraint(world, corners[0], corners[2], { kind: 'brace', breakStrain: 0.5, beamId: id }));
+  cons.push(addConstraint(world, corners[1], corners[3], { kind: 'brace', breakStrain: 0.5, beamId: id }));
+  world.stats.spawned++;
+  world.stats.partsAdded++;
+  return { particles: corners, constraints: cons };
 }
 
-export function buildBridge(world, x1, x2, y, segments) {
-  const parts = [];
-  const n = segments || 6;
+/**
+ * A wheel: a hub, eight rim beads and spokes. Rim and spokes never break —
+ * a wheel that shatters under its own load is no wheel at all.
+ */
+export function makeWheel(world, x, y, r = 26) {
+  const hub = addParticle(world, x, y, { r: 6, mass: 1.2, kind: 'hub' });
+  const rim = [];
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    rim.push(
+      addParticle(world, x + Math.cos(a) * r, y + Math.sin(a) * r, {
+        r: 5,
+        mass: 0.5,
+        kind: 'rim',
+      }),
+    );
+  }
+  const cons = [];
+  for (let i = 0; i < 8; i++) {
+    cons.push(addConstraint(world, rim[i], rim[(i + 1) % 8], { kind: 'rim', unbreakable: true }));
+    cons.push(addConstraint(world, hub, rim[i], { kind: 'spoke', unbreakable: true }));
+  }
+  world.stats.spawned++;
+  world.stats.partsAdded++;
+  return { hub, rim, constraints: cons };
+}
+
+/** A rope: a chain of beads that pulls but never pushes. */
+export function makeRope(world, x1, y1, x2, y2) {
+  const len = Math.hypot(x2 - x1, y2 - y1);
+  const n = Math.max(2, Math.ceil(len / 14));
   const pts = [];
   for (let i = 0; i <= n; i++) {
-    const x = x1 + ((x2 - x1) * i) / n;
-    const pinned = i === 0 || i === n;
-    const p = world.addParticle(new Particle(x, y, 7, 2, pinned));
-    pts.push(p);
+    const t = i / n;
+    pts.push(
+      addParticle(world, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, {
+        r: 3,
+        mass: 0.25,
+        kind: 'rope',
+        pinned: i === 0,
+      }),
+    );
   }
-  const cs = [];
-  for (let i = 0; i < n; i++) cs.push(link(world, pts[i], pts[i + 1], 'beam', 0.5));
-  parts.push({ kind: 'bridge', particles: pts, constraints: cs });
-  return parts;
+  const cons = [];
+  for (let i = 0; i < n; i++) {
+    cons.push(
+      addConstraint(world, pts[i], pts[i + 1], {
+        kind: 'rope',
+        rope: true,
+        breakStrain: 0.6,
+      }),
+    );
+  }
+  world.stats.partsAdded++;
+  return { particles: pts, constraints: cons };
 }
 
-export function buildCart(world, x, y) {
-  const wheelA = spawnWheel(world, x - 34, y, 24);
-  const wheelB = spawnWheel(world, x + 34, y, 24);
-  // Deck ends sit directly above the wheel hubs so the weld catches them
-  // and the cart holds together as one vehicle.
-  const deck = spawnBeam(world, x - 34, y - 34, x + 34, y - 34, false);
-  // Weld each deck end to its wheel's hub (the centre, which never moves
-  // relative to the deck), not to rim particles: rims roll away and any
-  // weld to them snaps the moment the wheel turns.
-  for (const [end, wheel] of [[deck.particles[0], wheelA], [deck.particles[2], wheelB]]) {
-    const joint = link(world, end, wheel.hub, 'joint', Infinity);
-    joint.breakAbs = 8;
-    deck.constraints.push(joint);
+/** A bomb: sits where dropped, ticks for a little over a second, then pops. */
+export function makeBomb(world, x, y) {
+  const p = addParticle(world, x, y, { r: 10, mass: 1.5, kind: 'bomb' });
+  world.bombs.push({ p, fuse: 1.2 });
+  world.stats.spawned++;
+  world.stats.partsAdded++;
+  return p;
+}
+
+/** A gravity zone: a rectangle inside which gravity points somewhere else. */
+export function makeGravityZone(world, x, y, w, h, gx = 0, gy = -500) {
+  const z = { x, y, w, h, gx, gy };
+  world.zones.push(z);
+  world.stats.partsAdded++;
+  return z;
+}
+
+/**
+ * A weld: pins two particles together with an absolute break limit. Welds
+ * use an absolute stretch limit instead of a ratio, because a weld whose
+ * rest length is near zero would snap under any ratio at all.
+ */
+export function weld(world, a, b) {
+  return addConstraint(world, a, b, { kind: 'weld', breakAbs: 20 });
+}
+
+/** A cart: two wheels and a timber deck welded to the hubs, not the rims. */
+export function makeCart(world, x, y) {
+  const front = makeWheel(world, x + 34, y, 24);
+  const back = makeWheel(world, x - 34, y, 24);
+  const deck = makeBeam(world, x - 52, y - 34, x + 52, y - 34, {});
+  weld(world, deck.particles[0], back.hub);
+  weld(world, deck.particles[deck.particles.length - 1], front.hub);
+  return { front, back, deck };
+}
+
+/**
+ * Erase whatever part sits nearest a point: the particle and every
+ * constraint touching it (and a bomb's fuse with it). Returns true if
+ * anything was removed.
+ */
+export function removePartAt(world, x, y, radius = 26) {
+  let best = null;
+  let bestD = radius;
+  for (const p of world.particles) {
+    if (p.dead || p.pinned) continue;
+    const d = Math.hypot(p.x - x, p.y - y);
+    if (d < bestD) {
+      bestD = d;
+      best = p;
+    }
   }
-  return [wheelA, wheelB, deck];
+  if (!best) return false;
+  best.dead = true;
+  for (const c of world.constraints) {
+    if (c.a === best || c.b === best) c.dead = true;
+  }
+  world.bombs = world.bombs.filter((b) => b.p !== best);
+  return true;
 }

@@ -1,310 +1,360 @@
-// physics.js — the simulation core of Timberworks.
-// A small deterministic verlet engine: point masses, distance constraints
-// (beams, ropes, crate edges), circle collisions and static segments.
-// One fixed timestep, one seeded PRNG: the same inputs always replay the
-// same collapse. No Math.random, no Date.now anywhere in here.
+// Timberworks physics core: a small verlet particle engine.
+// One job: move particles, solve constraints, collide with the world.
+// No DOM, no audio, no game rules here — levels and tools live elsewhere.
 
-export function mulberry32(seed) {
-  let a = seed >>> 0;
-  return function nextRandom() {
-    a |= 0; a = (a + 0x6D2B79F5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+export const DT = 1 / 60;
+export const WORLD_WIDTH = 1280;
+export const WORLD_HEIGHT = 800;
+
+/** A fresh, empty simulation. */
+export function createWorld(width = WORLD_WIDTH, height = WORLD_HEIGHT) {
+  return {
+    width,
+    height,
+    gravity: { x: 0, y: 900 },
+    particles: [],
+    constraints: [],
+    statics: [],
+    zones: [],
+    bombs: [],
+    goal: null,
+    finishX: null,
+    targetZone: null,
+    effects: [],
+    events: [],
+    broken: 0,
+    time: 0,
+    stats: { beamsPlaced: 0, spawned: 0, partsAdded: 0 },
   };
 }
 
-export class Particle {
-  constructor(x, y, radius, mass, pinned) {
-    this.x = x; this.y = y;
-    this.px = x; this.py = y;
-    this.radius = radius;
-    this.mass = mass;
-    this.invMass = pinned ? 0 : 1 / mass;
-    this.pinned = !!pinned;
-    this.grabbed = false;
-    this.resting = 0;
-  }
+/** Remove every particle, constraint, static and marker from a world, keeping its size. */
+export function clearWorld(world) {
+  world.particles.length = 0;
+  world.constraints.length = 0;
+  world.statics.length = 0;
+  world.zones.length = 0;
+  world.bombs.length = 0;
+  world.goal = null;
+  world.finishX = null;
+  world.targetZone = null;
+  world.effects.length = 0;
+  world.events.length = 0;
+  world.broken = 0;
+  world.time = 0;
+  world.stats = { beamsPlaced: 0, spawned: 0, partsAdded: 0 };
 }
 
-export class Constraint {
-  // A distance link between two particles. breakStrain is the stretch
-  // ratio (current/rest) at which the joint snaps; Infinity never breaks.
-  constructor(a, b, kind, breakStrain) {
-    this.a = a; this.b = b;
-    this.kind = kind || 'beam';
-    this.rest = Math.hypot(b.x - a.x, b.y - a.y);
-    this.breakStrain = breakStrain === undefined ? Infinity : breakStrain;
-    this.broken = false;
-    this.strain = 0;
-    this.stress = 0; // smoothed strain, for the creak colour
-  }
+export function addParticle(world, x, y, opts = {}) {
+  const p = {
+    x,
+    y,
+    px: x,
+    py: y,
+    r: opts.r ?? 4,
+    invMass: opts.pinned ? 0 : 1 / (opts.mass ?? 1),
+    pinned: !!opts.pinned,
+    kind: opts.kind ?? 'point',
+    beamId: opts.beamId ?? 0,
+    dead: false,
+    lastThud: -10,
+  };
+  world.particles.push(p);
+  return p;
 }
 
-export class GravityZone {
-  constructor(x, y, w, h, strength, label) {
-    this.x = x; this.y = y; this.w = w; this.h = h;
-    this.strength = strength; // negative = lifts, positive = extra pull
-    this.label = label || (strength < 0 ? 'LOW-G' : 'HEAVY-G');
-    this.phase = 0;
-  }
-  contains(px, py) {
-    return px >= this.x && px <= this.x + this.w && py >= this.y && py <= this.y + this.h;
-  }
+export function addConstraint(world, a, b, opts = {}) {
+  const rest = opts.rest ?? Math.hypot(b.x - a.x, b.y - a.y);
+  const c = {
+    a,
+    b,
+    rest,
+    kind: opts.kind ?? 'beam',
+    breakStrain: opts.breakStrain ?? null,
+    breakAbs: opts.breakAbs ?? null,
+    unbreakable: !!opts.unbreakable,
+    rope: !!opts.rope,
+    beamId: opts.beamId ?? 0,
+    dead: false,
+  };
+  world.constraints.push(c);
+  return c;
 }
 
-export class PhysicsWorld {
-  constructor(width, height, seed) {
-    this.width = width;
-    this.height = height;
-    this.gravity = 980; // px / s^2
-    this.particles = [];
-    this.constraints = [];
-    this.segments = []; // static {x1,y1,x2,y2} collision edges
-    this.zones = [];
-    this.bombs = []; // {particle, fuse, exploded}
-    this.rng = mulberry32(seed || 12345);
-    this.stepCount = 0;
-    this.onBreak = null; // (constraint) => void
-    this.onExplode = null; // (x, y, radius) => void
-    this.onLand = null; // (particle, speed) => void
-    this.iterations = 6;
-    this.airDrag = 0.999;
+export function addStatic(world, x1, y1, x2, y2, kind = 'ground') {
+  const s = { x1, y1, x2, y2, kind };
+  world.statics.push(s);
+  return s;
+}
+
+function breakConstraint(world, c, x, y) {
+  if (c.dead) return;
+  c.dead = true;
+  world.broken++;
+  world.effects.push({ kind: 'dust', x, y, t: 0, life: 0.6, r: 10 });
+  world.events.push({ type: 'snap', x, y });
+}
+
+/** A radial blast: throws particles, snaps nearby breakable constraints, leaves a flash. */
+export function explodeAt(world, x, y, radius, power) {
+  for (const p of world.particles) {
+    if (p.dead || p.pinned) continue;
+    const dx = p.x - x;
+    const dy = p.y - y;
+    const d = Math.hypot(dx, dy);
+    if (d >= radius || d < 0.001) continue;
+    const fall = 1 - d / radius;
+    const vx = (dx / d) * power * fall;
+    const vy = (dy / d) * power * fall - power * fall * 0.35;
+    p.px = p.x - vx * DT;
+    p.py = p.y - vy * DT;
   }
-
-  addParticle(p) { this.particles.push(p); return p; }
-  addConstraint(c) { this.constraints.push(c); return c; }
-
-  addSegment(x1, y1, x2, y2) {
-    const s = { x1, y1, x2, y2 };
-    this.segments.push(s);
-    return s;
+  for (const c of world.constraints) {
+    if (c.dead || c.unbreakable) continue;
+    const mx = (c.a.x + c.b.x) / 2;
+    const my = (c.a.y + c.b.y) / 2;
+    if (Math.hypot(mx - x, my - y) < radius * 0.9) breakConstraint(world, c, mx, my);
   }
+  world.effects.push({ kind: 'flash', x, y, t: 0, life: 0.45, r: radius });
+  world.events.push({ type: 'boom', x, y });
+}
 
-  addGravityZone(zone) { this.zones.push(zone); return zone; }
-
-  clearDynamic() {
-    this.particles.length = 0;
-    this.constraints.length = 0;
-    this.zones.length = 0;
-    this.bombs.length = 0;
-  }
-
-  particleInZone(p) {
-    for (const z of this.zones) if (z.contains(p.x, p.y)) return z;
-    return null;
-  }
-
-  step(dt) {
-    this.stepCount++;
-    const g = this.gravity * dt * dt;
-    for (const p of this.particles) {
-      if (p.invMass === 0 || p.grabbed) { p.px = p.x; p.py = p.y; continue; }
-      const vx = (p.x - p.px) * this.airDrag;
-      const vy = (p.y - p.py) * this.airDrag;
-      p.px = p.x; p.py = p.y;
-      let gy = g;
-      const zone = this.particleInZone(p);
-      if (zone) gy = g * (1 + zone.strength);
-      p.x += vx;
-      p.y += vy + gy;
+function gravityAt(world, p) {
+  for (const z of world.zones) {
+    if (p.x >= z.x && p.x <= z.x + z.w && p.y >= z.y && p.y <= z.y + z.h) {
+      return z;
     }
-    for (let i = 0; i < this.iterations; i++) this.solveConstraints();
-    this.collideParticles();
-    this.collideSegments();
-    this.collideBeamSurfaces();
-    this.constrainToBounds();
-    this.updateBombs(dt);
-    for (const z of this.zones) z.phase += dt;
   }
+  return world.gravity;
+}
 
-  solveConstraints() {
-    for (const c of this.constraints) {
-      if (c.broken) continue;
-      const a = c.a, b = c.b;
-      const dx = b.x - a.x, dy = b.y - a.y;
-      const dist = Math.hypot(dx, dy) || 0.0001;
-      const strain = c.breakAbs !== undefined
-        ? Math.abs(dist - c.rest) / c.breakAbs
-        : Math.abs(dist - c.rest) / c.rest;
-      c.strain = strain;
-      c.stress = c.stress * 0.9 + Math.min(strain * 6, 1) * 0.1;
-      // Welds break on absolute stretch (px), not ratio: two particles
-      // welded at the same spot have a rest length near zero, where a
-      // ratio would read any separation as infinite strain.
-      if (c.breakAbs !== undefined) {
-        if (Math.abs(dist - c.rest) > c.breakAbs) {
-          c.broken = true;
-          if (this.onBreak) this.onBreak(c);
-          continue;
-        }
-      } else if (c.breakStrain !== Infinity && strain > c.breakStrain) {
-        c.broken = true;
-        if (this.onBreak) this.onBreak(c);
-        continue;
-      }
-      const diff = (dist - c.rest) / dist;
+function closestOnSegment(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 === 0 ? 0 : ((px - x1) * dx + (py - y1) * dy) / len2;
+  t = Math.max(0, Math.min(1, t));
+  return { x: x1 + dx * t, y: y1 + dy * t, t };
+}
+
+function collideParticleStatic(world, p) {
+  for (const s of world.statics) {
+    const c = closestOnSegment(p.x, p.y, s.x1, s.y1, s.x2, s.y2);
+    let dx = p.x - c.x;
+    let dy = p.y - c.y;
+    let d = Math.hypot(dx, dy);
+    if (d >= p.r) continue;
+    if (d < 0.001) {
+      dx = 0;
+      dy = -1;
+      d = 1;
+    }
+    const nx = dx / d;
+    const ny = dy / d;
+    const push = p.r - d;
+    p.x += nx * push;
+    p.y += ny * push;
+    // Rolling friction: damp the velocity along the surface tangent.
+    const vx = p.x - p.px;
+    const vy = p.y - p.py;
+    const vn = vx * nx + vy * ny;
+    let tx = vx - vn * nx;
+    let ty = vy - vn * ny;
+    const damp = p.kind === 'ball' ? 0.995 : 0.985;
+    tx *= damp;
+    ty *= damp;
+    const speed = Math.hypot(vx, vy);
+    if (speed > 170 && world.time - p.lastThud > 0.15) {
+      p.lastThud = world.time;
+      world.events.push({ type: 'thud', x: p.x, y: p.y, v: speed });
+    }
+    p.px = p.x - (vn * nx + tx);
+    p.py = p.y - (vn * ny + ty);
+    if (vn < 0) {
+      p.px = p.x - tx;
+      p.py = p.y - ty;
+    }
+  }
+}
+
+function collideParticles(world) {
+  const ps = world.particles;
+  for (let i = 0; i < ps.length; i++) {
+    const a = ps[i];
+    if (a.dead) continue;
+    for (let j = i + 1; j < ps.length; j++) {
+      const b = ps[j];
+      if (b.dead) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const min = a.r + b.r;
+      const d2 = dx * dx + dy * dy;
+      if (d2 >= min * min || d2 === 0) continue;
+      const d = Math.sqrt(d2);
+      if (d < 1) continue; // Coincident particles: no direction to push along.
+      const overlap = (min - d) / d;
       const wSum = a.invMass + b.invMass;
       if (wSum === 0) continue;
-      const wa = a.invMass / wSum, wb = b.invMass / wSum;
-      const ox = dx * diff, oy = dy * diff;
-      a.x += ox * wa; a.y += oy * wa;
-      b.x -= ox * wb; b.y -= oy * wb;
+      const wa = a.invMass / wSum;
+      const wb = b.invMass / wSum;
+      a.x -= dx * overlap * wa;
+      a.y -= dy * overlap * wa;
+      b.x += dx * overlap * wb;
+      b.y += dy * overlap * wb;
     }
   }
+}
 
-  collideParticles() {
-    const ps = this.particles;
-    for (let i = 0; i < ps.length; i++) {
-      const a = ps[i];
-      for (let j = i + 1; j < ps.length; j++) {
-        const b = ps[j];
-        if (a.invMass === 0 && b.invMass === 0) continue;
-        const dx = b.x - a.x, dy = b.y - a.y;
-        const min = a.radius + b.radius;
-        const d2 = dx * dx + dy * dy;
-        if (d2 >= min * min || d2 === 0) continue;
-        const d = Math.sqrt(d2);
-        // Particles welded to the same spot sit ~0 apart: never let the
-        // (min-d)/d push explode them — below 1 px they are one joint,
-        // not a collision.
-        if (d < 1) continue;
-        const overlap = (min - d) / d;
-        const wSum = a.invMass + b.invMass;
-        const wa = a.invMass / wSum, wb = b.invMass / wSum;
-        a.x -= dx * overlap * wa; a.y -= dy * overlap * wa;
-        b.x += dx * overlap * wb; b.y += dy * overlap * wb;
-      }
-    }
-  }
-
-  // Beams, crates and bridges are solid surfaces: a ball or crate resting
-  // on a beam collides with the beam's edge, not just its joints, so
-  // ramps and decks actually carry weight.
-  collideBeamSurfaces() {
-    const solid = new Set(['beam', 'crate', 'bridge', 'tower-floor']);
-    for (const c of this.constraints) {
-      if (c.broken || !solid.has(c.kind)) continue;
-      const a = c.a, b = c.b;
-      const dx = b.x - a.x, dy = b.y - a.y;
-      const len2 = dx * dx + dy * dy || 1;
-      for (const p of this.particles) {
-        if (p === a || p === b || p.invMass === 0) continue;
-        if (p.role === 'rope' || p.role === 'wheel-rim') continue;
-        // A particle welded to either end of this beam is part of the
-        // beam: the surface must not shove it off.
-        let weldedHere = false;
-        for (const j of this.constraints) {
-          if (j.kind !== 'joint' || j.broken) continue;
-          if ((j.a === p && (j.b === a || j.b === b)) || (j.b === p && (j.a === a || j.a === b))) { weldedHere = true; break; }
-        }
-        if (weldedHere) continue;
-        let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
-        t = Math.max(0, Math.min(1, t));
-        const cx = a.x + dx * t, cy = a.y + dy * t;
-        const ox = p.x - cx, oy = p.y - cy;
-        const d = Math.hypot(ox, oy);
-        const min = p.radius + 5;
-        // A beam's own middle particle sits exactly on its beam: never
-        // push it off, or the beam fights itself apart.
-        if (d < 2) continue;
-        if (d < min) {
-          const push = (min - d) / d;
-          p.x += ox * push; p.y += oy * push;
-        } else if (d <= 0.0001) {
-          p.y = cy - min;
+function collideBeamStatics(world) {
+  for (const c of world.constraints) {
+    if (c.dead || (c.kind !== 'beam' && c.kind !== 'brace')) continue;
+    for (const s of world.statics) {
+      // Closest approach between the beam segment and the static segment,
+      // checked through the four endpoint-to-segment distances.
+      const ends = [
+        closestOnSegment(c.a.x, c.a.y, s.x1, s.y1, s.x2, s.y2),
+        closestOnSegment(c.b.x, c.b.y, s.x1, s.y1, s.x2, s.y2),
+        closestOnSegment(s.x1, s.y1, c.a.x, c.a.y, c.b.x, c.b.y),
+        closestOnSegment(s.x2, s.y2, c.a.x, c.a.y, c.b.x, c.b.y),
+      ];
+      let best = null;
+      let bestD = Infinity;
+      for (let k = 0; k < ends.length; k++) {
+        const e = ends[k];
+        const px = k === 0 ? c.a.x : k === 1 ? c.b.x : k === 2 ? s.x1 : s.x2;
+        const py = k === 0 ? c.a.y : k === 1 ? c.b.y : k === 2 ? s.y1 : s.y2;
+        const d = Math.hypot(px - e.x, py - e.y);
+        if (d < bestD) {
+          bestD = d;
+          best = { px, py, cx: e.x, cy: e.y };
         }
       }
+      if (!best || bestD < 2 || bestD >= 7) continue; // Degenerate or clear: leave it alone.
+      let nx = best.px - best.cx;
+      let ny = best.py - best.cy;
+      const n = Math.hypot(nx, ny);
+      if (n < 0.001) continue;
+      nx /= n;
+      ny /= n;
+      const push = (7 - bestD) / 2;
+      const wSum = c.a.invMass + c.b.invMass;
+      if (wSum === 0) continue;
+      c.a.x += nx * push * (c.a.invMass / wSum);
+      c.a.y += ny * push * (c.a.invMass / wSum);
+      c.b.x += nx * push * (c.b.invMass / wSum);
+      c.b.y += ny * push * (c.b.invMass / wSum);
     }
   }
+}
 
-  collideSegments() {
-    for (const p of this.particles) {
-      if (p.invMass === 0) continue;
-      for (const s of this.segments) {
-        const dx = s.x2 - s.x1, dy = s.y2 - s.y1;
-        const len2 = dx * dx + dy * dy || 1;
-        let t = ((p.x - s.x1) * dx + (p.y - s.y1) * dy) / len2;
-        t = Math.max(0, Math.min(1, t));
-        const cx = s.x1 + dx * t, cy = s.y1 + dy * t;
-        const ox = p.x - cx, oy = p.y - cy;
-        const d = Math.hypot(ox, oy);
-        if (d < p.radius && d > 0.0001) {
-          const push = (p.radius - d) / d;
-          p.x += ox * push; p.y += oy * push;
-          const impact = Math.hypot(p.x - p.px, p.y - p.py);
-          if (impact > 9 && this.onLand) this.onLand(p, impact);
-          // Rolling friction on a surface: bleed off horizontal speed
-          // so a ball that rolls home actually stops in the goal ring
-          // instead of sailing past it.
-          p.px = p.x - (p.x - p.px) * 0.94;
-        } else if (d <= 0.0001) {
-          p.y = cy - p.radius;
-        }
+/** Balls roll on beams as capsules, not as beads: a ball resting on a beam
+ *  touches the plank's whole span, so it can never slip between two beads. */
+function collideBallBeams(world) {
+  for (const p of world.particles) {
+    if (p.dead || p.pinned || p.kind !== 'ball') continue;
+    for (const c of world.constraints) {
+      if (c.dead || (c.kind !== 'beam' && c.kind !== 'brace')) continue;
+      const closest = closestOnSegment(p.x, p.y, c.a.x, c.a.y, c.b.x, c.b.y);
+      const dx = p.x - closest.x;
+      const dy = p.y - closest.y;
+      const min = p.r + 4;
+      const d = Math.hypot(dx, dy);
+      if (d >= min || d < 0.001) continue;
+      const nx = dx / d;
+      const ny = dy / d;
+      p.x += nx * (min - d);
+      p.y += ny * (min - d);
+      const vx = p.x - p.px;
+      const vy = p.y - p.py;
+      const vn = vx * nx + vy * ny;
+      const tx = (vx - vn * nx) * 0.99;
+      const ty = (vy - vn * ny) * 0.99;
+      p.px = p.x - (vn * nx + tx);
+      p.py = p.y - (vn * ny + ty);
+      if (vn < 0) {
+        p.px = p.x - tx;
+        p.py = p.y - ty;
+      }
+    }
+  }
+}
+
+function solveConstraints(world) {
+  for (const c of world.constraints) {
+    if (c.dead) continue;
+    const dx = c.b.x - c.a.x;
+    const dy = c.b.y - c.a.y;
+    const d = Math.hypot(dx, dy);
+    if (d < 0.001) continue;
+    if (c.rope && d < c.rest) continue; // A rope never pushes: slack is free.
+    const diff = (d - c.rest) / d;
+    if (!c.unbreakable) {
+      if (c.breakAbs !== null && Math.abs(d - c.rest) > c.breakAbs) {
+        breakConstraint(world, c, (c.a.x + c.b.x) / 2, (c.a.y + c.b.y) / 2);
+        continue;
+      }
+      if (c.breakStrain !== null && Math.abs(d - c.rest) / c.rest > c.breakStrain) {
+        breakConstraint(world, c, (c.a.x + c.b.x) / 2, (c.a.y + c.b.y) / 2);
+        continue;
+      }
+    }
+    const wSum = c.a.invMass + c.b.invMass;
+    if (wSum === 0) continue;
+    const wa = c.a.invMass / wSum;
+    const wb = c.b.invMass / wSum;
+    c.a.x += dx * diff * wa;
+    c.a.y += dy * diff * wa;
+    c.b.x -= dx * diff * wb;
+    c.b.y -= dy * diff * wb;
+  }
+}
+
+/** Advance the simulation one fixed step. */
+export function stepWorld(world, dt = DT) {
+  world.time += dt;
+
+  for (const bomb of [...world.bombs]) {
+    bomb.fuse -= dt;
+    if (bomb.fuse <= 0) {
+      world.bombs.splice(world.bombs.indexOf(bomb), 1);
+      if (!bomb.p.dead) {
+        bomb.p.dead = true;
+        explodeAt(world, bomb.p.x, bomb.p.y, 150, 620);
       }
     }
   }
 
-  constrainToBounds() {
-    for (const p of this.particles) {
-      if (p.invMass === 0) continue;
-      if (p.x < p.radius) p.x = p.radius;
-      if (p.x > this.width - p.radius) p.x = this.width - p.radius;
-      if (p.y > this.height - p.radius) {
-        p.y = this.height - p.radius;
-        const impact = Math.hypot(p.x - p.px, p.y - p.py);
-        if (impact > 9 && this.onLand) this.onLand(p, impact);
-        p.px = p.x - (p.x - p.px) * 0.94;
-      }
-      if (p.y < p.radius) p.y = p.radius;
-    }
+  for (const p of world.particles) {
+    if (p.dead || p.pinned) continue;
+    const g = gravityAt(world, p);
+    const vx = (p.x - p.px) * 0.999;
+    const vy = (p.y - p.py) * 0.999;
+    p.px = p.x;
+    p.py = p.y;
+    p.x += vx + g.x * dt * dt;
+    p.y += vy + g.y * dt * dt;
   }
 
-  updateBombs(dt) {
-    for (const bomb of this.bombs) {
-      if (bomb.exploded) continue;
-      bomb.fuse -= dt;
-      if (bomb.fuse <= 0) this.detonateBomb(bomb);
-    }
-  }
+  for (let i = 0; i < 12; i++) solveConstraints(world);
 
-  detonateBomb(bomb) {
-    bomb.exploded = true;
-    const p = bomb.particle;
-    const R = bomb.radius;
-    for (const q of this.particles) {
-      if (q === p || q.invMass === 0) continue;
-      const dx = q.x - p.x, dy = q.y - p.y;
-      const d = Math.hypot(dx, dy) || 1;
-      if (d < R) {
-        const force = (1 - d / R) * 26;
-        q.x += (dx / d) * force;
-        q.y += (dy / d) * force - 4;
-      }
-    }
-    for (const c of this.constraints) {
-      const mx = (c.a.x + c.b.x) / 2, my = (c.a.y + c.b.y) / 2;
-      if (Math.hypot(mx - p.x, my - p.y) < R * 0.7 && !c.broken) {
-        c.broken = true;
-        if (this.onBreak) this.onBreak(c);
-      }
-    }
-    if (this.onExplode) this.onExplode(p.x, p.y, R);
+  for (const p of world.particles) {
+    if (p.dead || p.pinned) continue;
+    collideParticleStatic(world, p);
+    if (p.x < p.r) p.x = p.r;
+    if (p.x > world.width - p.r) p.x = world.width - p.r;
+    if (p.y > world.height - p.r) p.y = world.height - p.r;
+    if (p.y < p.r) p.y = p.r;
   }
+  collideParticles(world);
+  collideBeamStatics(world);
+  collideBallBeams(world);
 
-  // How far the structure has sagged / moved: used by level win checks.
-  maxParticleSpeed() {
-    let m = 0;
-    for (const p of this.particles) {
-      const s = Math.hypot(p.x - p.px, p.y - p.py);
-      if (s > m) m = s;
-    }
-    return m;
-  }
+  for (const e of world.effects) e.t += dt;
+  world.effects = world.effects.filter((e) => e.t < e.life);
+}
 
-  countIntactConstraints() {
-    let n = 0;
-    for (const c of this.constraints) if (!c.broken) n++;
-    return n;
-  }
+/** Drop finished particles and constraints from the arrays. */
+export function sweepWorld(world) {
+  world.particles = world.particles.filter((p) => !p.dead);
+  world.constraints = world.constraints.filter((c) => !c.dead);
 }

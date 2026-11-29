@@ -1,83 +1,91 @@
-// input.js — mouse and keyboard control for Timberworks.
-// One tool at a time from the toolbar: beam (drag two points), ball,
-// crate, wheel, rope (drag two points), bomb, gravity zone (drag a
-// rectangle), grab (drag any part), erase (click a part to remove it).
-// Placement snaps to a 20 px grid when snapping is on, and a beam's ends
-// weld to nearby joints so structures hold together.
+// Timberworks input: mouse, touch and keyboard for the nine tools.
+// Pointer work is translated into game calls; this file holds no rules.
 
-export const TOOLS = [
-  { id: 'beam', label: '🪵 Beam', hint: 'Drag between two points to lay a timber beam' },
-  { id: 'ball', label: '⚪ Ball', hint: 'Click to drop a heavy steel ball' },
-  { id: 'crate', label: '📦 Crate', hint: 'Click to drop a wooden crate' },
-  { id: 'wheel', label: '🛞 Wheel', hint: 'Click to drop a rolling wheel' },
-  { id: 'rope', label: '🪢 Rope', hint: 'Drag between two points to hang a rope' },
-  { id: 'bomb', label: '💣 Bomb', hint: 'Click to plant a bomb — it blows in 2.5 s' },
-  { id: 'zone', label: '🌀 Gravity', hint: 'Drag a rectangle: low-g lifts, heavy-g pulls' },
-  { id: 'grab', label: '✋ Grab', hint: 'Drag any part to move it, fling it, shake it loose' },
-  { id: 'erase', label: '🧽 Erase', hint: 'Click a part to remove it' },
-];
+export const TOOLS = ['select', 'beam', 'ball', 'crate', 'wheel', 'rope', 'bomb', 'zone', 'erase'];
 
-export class InputManager {
-  constructor(canvas, callbacks) {
-    this.canvas = canvas;
-    this.cb = callbacks; // {onDown,onMove,onUp,onWheel}
-    this.down = false;
-    this.startX = 0; this.startY = 0;
-    this.x = 0; this.y = 0;
-    canvas.addEventListener('pointerdown', (e) => {
-      const p = this.toCanvas(e);
-      this.down = true; this.startX = p.x; this.startY = p.y; this.x = p.x; this.y = p.y;
-      canvas.setPointerCapture(e.pointerId);
-      this.cb.onDown(p.x, p.y, e);
-    });
-    canvas.addEventListener('pointermove', (e) => {
-      const p = this.toCanvas(e);
-      this.x = p.x; this.y = p.y;
-      this.cb.onMove(p.x, p.y, this.down, e);
-    });
-    canvas.addEventListener('pointerup', (e) => {
-      const p = this.toCanvas(e);
-      this.down = false;
-      this.cb.onUp(p.x, p.y, e);
-    });
-    canvas.addEventListener('pointerleave', () => {
-      this.cb.onMove(this.x, this.y, false, null);
-    });
-    window.addEventListener('keydown', (e) => this.cb.onKey(e));
-  }
+const TOOL_KEYS = { 1: 'select', 2: 'beam', 3: 'ball', 4: 'crate', 5: 'wheel', 6: 'rope', 7: 'bomb', 8: 'zone', 9: 'erase' };
 
-  toCanvas(e) {
-    const r = this.canvas.getBoundingClientRect();
+/**
+ * Bind the canvas and keyboard to a game object. The game supplies:
+ * setTool, spawnAt(tool,x,y), dragBeam(x1,y1,x2,y2), dragRope(...),
+ * dragZone(...), eraseAt(x,y), grabAt(x,y), moveGrabbed(x,y), releaseGrabbed(),
+ * setGhost(ghost|null), togglePause(), resetLevel(), toggleMute(), audio.
+ */
+export function bindInput(canvas, game) {
+  let drag = null;
+  let grabbed = false;
+
+  function posOf(e) {
+    const rect = canvas.getBoundingClientRect();
     return {
-      x: (e.clientX - r.left) * (this.canvas.width / r.width),
-      y: (e.clientY - r.top) * (this.canvas.height / r.height),
+      x: ((e.clientX - rect.left) / rect.width) * canvas.width,
+      y: ((e.clientY - rect.top) / rect.height) * canvas.height,
     };
   }
 
-  static snap(value, grid, on) {
-    return on ? Math.round(value / grid) * grid : value;
-  }
-}
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    canvas.setPointerCapture(e.pointerId);
+    game.audio.unlock();
+    const p = posOf(e);
+    const tool = game.tool;
+    if (tool === 'beam' || tool === 'rope' || tool === 'zone') {
+      drag = { tool, x1: p.x, y1: p.y, x2: p.x, y2: p.y };
+      game.setGhost({ kind: tool, x1: p.x, y1: p.y, x2: p.x, y2: p.y });
+    } else if (tool === 'select') {
+      grabbed = game.grabAt(p.x, p.y);
+    } else if (tool === 'erase') {
+      game.eraseAt(p.x, p.y);
+    } else {
+      game.spawnAt(tool, p.x, p.y);
+      game.setGhost({ kind: 'circle', x1: p.x, y1: p.y, r: tool === 'ball' ? 16 : tool === 'wheel' ? 26 : 10 });
+      setTimeout(() => game.setGhost(null), 120);
+    }
+  });
 
-// Find the part whose particle sits closest to (x, y) within radius.
-export function partAt(parts, x, y, radius) {
-  let best = null, bestD = radius;
-  for (const part of parts) {
-    for (const p of part.particles) {
-      const d = Math.hypot(p.x - x, p.y - y);
-      if (d < bestD) { bestD = d; best = part; }
+  canvas.addEventListener('pointermove', (e) => {
+    const p = posOf(e);
+    if (drag) {
+      drag.x2 = p.x;
+      drag.y2 = p.y;
+      game.setGhost({ kind: drag.tool, x1: drag.x1, y1: drag.y1, x2: p.x, y2: p.y });
+    } else if (grabbed) {
+      game.moveGrabbed(p.x, p.y);
+    }
+  });
+
+  function endDrag(e) {
+    if (drag) {
+      const p = posOf(e);
+      const d = drag;
+      drag = null;
+      game.setGhost(null);
+      const len = Math.hypot(p.x - d.x1, p.y - d.y1);
+      if (len < 18) return;
+      if (d.tool === 'beam') game.dragBeam(d.x1, d.y1, p.x, p.y);
+      else if (d.tool === 'rope') game.dragRope(d.x1, d.y1, p.x, p.y);
+      else if (d.tool === 'zone') game.dragZone(d.x1, d.y1, p.x, p.y);
+    }
+    if (grabbed) {
+      grabbed = false;
+      game.releaseGrabbed();
     }
   }
-  return best;
-}
 
-// Find the single nearest free particle (for grabbing).
-export function particleAt(world, x, y, radius) {
-  let best = null, bestD = radius;
-  for (const p of world.particles) {
-    if (p.invMass === 0) continue;
-    const d = Math.hypot(p.x - x, p.y - y);
-    if (d < bestD) { bestD = d; best = p; }
-  }
-  return best;
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+
+  window.addEventListener('keydown', (e) => {
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+    if (e.code === 'Space') {
+      e.preventDefault();
+      game.togglePause();
+    } else if (e.code === 'KeyR') {
+      game.resetLevel();
+    } else if (e.code === 'KeyM') {
+      game.toggleMute();
+    } else if (TOOL_KEYS[e.key]) {
+      game.setTool(TOOL_KEYS[e.key]);
+    }
+  });
 }
